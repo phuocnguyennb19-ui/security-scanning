@@ -1,0 +1,103 @@
+name: sonarqube
+
+# SonarQube Community Build + PostgreSQL for one Linux VM.
+# Host prerequisite (Elasticsearch inside SonarQube): sysctl vm.max_map_count >= 524288, fs.file-max >= 131072.
+# Upgrading SONARQUBE_VERSION migrates the database one way: take `scripts/deploy.sh backup` first.
+
+x-base: &base
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+
+services:
+  db:
+    <<: *base
+    build:
+      context: .
+      dockerfile: image/postgres.dockerfile
+    image: sonarqube/postgres:${SONAR_STACK_TAG:?set SONAR_STACK_TAG in .env}
+    environment:
+      POSTGRES_DB: sonarqube
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: ${SONAR_DB_PASSWORD:?set SONAR_DB_PASSWORD in .env}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,uid=70,gid=70,mode=1770
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=2770
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    shm_size: 256m
+    pids_limit: 200
+    mem_limit: ${DB_MEMORY:-1g}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sonar", "-d", "sonarqube"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - backend
+
+  sonarqube:
+    <<: *base
+    image: sonarqube:${SONARQUBE_VERSION:?set SONARQUBE_VERSION in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonarqube
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD:?set SONAR_DB_PASSWORD in .env}
+      # Public URL behind OpenResty; used in links SonarQube puts in e-mails and MR comments.
+      SONAR_CORE_SERVERBASEURL: ${SONAR_PUBLIC_URL:?set SONAR_PUBLIC_URL in .env}
+      SONAR_TELEMETRY_ENABLE: "false"
+      SONAR_WEB_JAVAOPTS: ${SONAR_WEB_JAVAOPTS:--Xmx1g}
+      SONAR_CE_JAVAOPTS: ${SONAR_CE_JAVAOPTS:--Xmx1g}
+      SONAR_SEARCH_JAVAOPTS: ${SONAR_SEARCH_JAVAOPTS:--Xms1g -Xmx1g}
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-extensions:/opt/sonarqube/extensions
+      - sonarqube-logs:/opt/sonarqube/logs
+    # Elasticsearch refuses to start below these limits.
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+      nproc: 8192
+    pids_limit: 4096
+    mem_limit: ${SONARQUBE_MEMORY:-4g}
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      # First start and upgrades run DB migrations and build the search index.
+      start_period: 5m
+    ports:
+      # Loopback only: OpenResty on the gateway network is the public entry point.
+      - ${LOCAL_BIND:-127.0.0.1}:9000:9000
+    networks:
+      - backend
+      - gateway
+
+volumes:
+  db-data:
+  sonarqube-data:
+  sonarqube-extensions:
+  sonarqube-logs:
+
+networks:
+  backend:
+    internal: true
+  # Created by the OpenResty stack (Project Devops/Openresty/compose.yml); start that one first.
+  gateway:
+    name: ${GATEWAY_NETWORK:-gateway}
+    external: true

@@ -6,7 +6,7 @@ blocking gates on **GitLab CI** and **GitHub Actions**:
 - **SonarQube**: code quality, SAST, security hotspots, coverage; blocks when the quality gate fails.
 - **Trivy**: secrets, dependency CVEs, IaC misconfigurations, container images; blocks on serious findings.
 
-The SonarQube server itself lives in a separate repository (`sonarqube-server`).
+The SonarQube server these templates report to is in [`sonarqube-server/`](sonarqube-server/README.md).
 
 ```
 .github/workflows/trivy.yml       reusable workflow: trivy:secrets|dependencies|iac|image
@@ -18,6 +18,7 @@ examples/github-ci.yml            example .github/workflows/ci.yml for an applic
 examples/gitlab-ci.yml            example .gitlab-ci.yml for an application repo
 .trivyignore.example.yaml         example exceptions file for an application repo
 CODEOWNERS                        every change needs a DevSecOps review
+sonarqube-server/                 the SonarQube + PostgreSQL Compose stack (own README)
 ```
 
 ## Gates
@@ -148,6 +149,7 @@ and add CODEOWNERS for those files.
 ## Releases
 
 Change on a branch → MR/PR (CODEOWNERS review, `lint.yml` green) → merge → new tag (`v1.1.0`).
+Tags version the CI templates; a change under `sonarqube-server/` alone needs no new tag.
 Never move an existing tag. Application repositories bump their `ref` / `@tag` when ready;
 rollback = go back to the previous tag.
 
