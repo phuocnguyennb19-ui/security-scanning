@@ -1,0 +1,36 @@
+# Self-check for this repo: lint the reusable workflows, the examples and the GitLab templates.
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # actionlint bundles shellcheck, so run: scripts are checked too. The example caller is linted
+      # as a workflow with its calls to this repo pointed at the local files.
+      - name: actionlint
+        run: |
+          mkdir -p "$RUNNER_TEMP/lint/.github/workflows"
+          cp .github/workflows/*.yml "$RUNNER_TEMP/lint/.github/workflows/"
+          sed 's#[^/ ]*/security-scanning/\(.github/workflows/[a-z]*\.yml\)@v[0-9.]*#./\1#' \
+            examples/github-ci.yml > "$RUNNER_TEMP/lint/.github/workflows/example-ci.yml"
+          git -C "$RUNNER_TEMP/lint" init -q
+          docker run --rm -v "$RUNNER_TEMP/lint:/repo" -w /repo rhysd/actionlint:1.7.12 -no-color
+
+      - name: yamllint
+        run: |
+          pipx run yamllint==1.38.0 -d '{extends: relaxed, rules: {line-length: {max: 130}}}' \
+            .github gitlab examples .trivyignore.example.yaml

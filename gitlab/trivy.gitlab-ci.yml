@@ -1,0 +1,136 @@
+# Trivy scans for any GitLab project. Include it from the shared templates project, pinned to a tag:
+#
+#   include:
+#     - project: <group>/security-scanning
+#       ref: v1.0.0
+#       file: gitlab/trivy.gitlab-ci.yml
+#
+# Jobs (stage test, all blocking):
+#   trivy:secrets       secrets in the working tree, any severity blocks
+#   trivy:dependencies  lockfile CVEs, blocks on TRIVY_GATE_SEVERITY with a fix available; CycloneDX SBOM
+#   trivy:iac           Dockerfile/Compose/K8s/Helm/Terraform misconfig, blocks on TRIVY_GATE_SEVERITY
+#   trivy:image         only when TRIVY_SCAN_IMAGE is set; the image must be pushed in an earlier stage
+#
+# Every job keeps the full report (all severities) as JSON, JUnit (Tests tab, all GitLab tiers) and
+# SARIF (imported by the sonarqube job). Exceptions live in the project's .trivyignore.yaml, each with
+# a statement and expired_at; never lower the gate or add allow_failure to get a green pipeline.
+
+# Portability (set any of these as CI/CD variables or in the including .gitlab-ci.yml):
+#   TRIVY_IMAGE_REPOSITORY    mirror of aquasec/trivy (air-gapped runners, Docker Hub rate limits)
+#   TRIVY_DB_REPOSITORY, TRIVY_JAVA_DB_REPOSITORY   mirrors of the vulnerability databases
+#   TRIVY_PLATFORM            os/arch of TRIVY_SCAN_IMAGE; default: the runner's own architecture
+#   TRIVY_INSECURE            "true" for a plain-HTTP or self-signed registry
+#   TRIVY_USERNAME/PASSWORD   credentials for a registry other than this GitLab's
+#   Runner tags: add `default: tags: [...]` in the including file; it applies to these jobs too.
+# Needs a docker or kubernetes executor (jobs run in the Trivy image) and a `test` stage.
+variables:
+  TRIVY_IMAGE_REPOSITORY: aquasec/trivy
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_GATE_SEVERITY: "HIGH,CRITICAL"
+  # Image reference to scan, e.g. $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA. Empty = trivy:image does not run.
+  TRIVY_SCAN_IMAGE: ""
+
+.trivy:
+  stage: test
+  image:
+    name: ${TRIVY_IMAGE_REPOSITORY}:${TRIVY_VERSION}
+    entrypoint: [""]
+  interruptible: true
+  variables:
+    TRIVY_CACHE_DIR: .trivycache
+    TRIVY_NO_PROGRESS: "true"
+    TRIVY_TIMEOUT: 15m
+    TRIVY_SKIP_DIRS: .trivycache,.sonar
+  cache:
+    key: trivy-${TRIVY_VERSION}
+    paths:
+      - .trivycache/
+    when: always
+  before_script:
+    - trivy --version
+    # Trivy aborts when TRIVY_IGNOREFILE names a missing file, so set it only when the repo has one.
+    - if [ -f .trivyignore.yaml ]; then export TRIVY_IGNOREFILE=.trivyignore.yaml; fi
+  artifacts:
+    when: always
+    expire_in: 30 days
+
+trivy:secrets:
+  extends: .trivy
+  script:
+    - trivy fs --scanners secret --format json --output trivy-secrets.json .
+    - trivy convert --format template --template "@/contrib/junit.tpl" --output trivy-secrets-junit.xml trivy-secrets.json
+    - trivy convert --format sarif --output trivy-secrets.sarif trivy-secrets.json
+    # Trivy masks the matched value in its output; the gate prints rule, file and line only.
+    - trivy convert --format table --exit-code 1 trivy-secrets.json
+  artifacts:
+    paths: [trivy-secrets.json, trivy-secrets.sarif]
+    reports:
+      junit: trivy-secrets-junit.xml
+
+trivy:dependencies:
+  extends: .trivy
+  script:
+    - trivy fs --scanners vuln --list-all-pkgs --format json --output trivy-dependencies.json .
+    - trivy convert --format template --template "@/contrib/junit.tpl"
+      --output trivy-dependencies-junit.xml trivy-dependencies.json
+    - trivy convert --format sarif --output trivy-dependencies.sarif trivy-dependencies.json
+    - trivy convert --format cyclonedx --output gl-sbom-repo.cdx.json trivy-dependencies.json
+    # Gate: second pass on the cached DB, because --ignore-unfixed is a scan option, not a convert one.
+    - trivy fs --scanners vuln --skip-db-update --skip-java-db-update --severity "$TRIVY_GATE_SEVERITY"
+      --ignore-unfixed --exit-code 1 --format table .
+  artifacts:
+    paths: [trivy-dependencies.json, trivy-dependencies.sarif, gl-sbom-repo.cdx.json]
+    reports:
+      junit: trivy-dependencies-junit.xml
+      cyclonedx: gl-sbom-repo.cdx.json
+
+trivy:iac:
+  extends: .trivy
+  script:
+    - trivy config --format json --output trivy-iac.json .
+    - trivy convert --format template --template "@/contrib/junit.tpl" --output trivy-iac-junit.xml trivy-iac.json
+    - trivy convert --format sarif --output trivy-iac.sarif trivy-iac.json
+    - trivy convert --format table --severity "$TRIVY_GATE_SEVERITY" --exit-code 1 trivy-iac.json
+  artifacts:
+    paths: [trivy-iac.json, trivy-iac.sarif]
+    reports:
+      junit: trivy-iac-junit.xml
+
+trivy:image:
+  extends: .trivy
+  script:
+    # The job token is only ever sent to this GitLab's registry; for another registry set
+    # TRIVY_USERNAME / TRIVY_PASSWORD as masked CI/CD variables.
+    - |
+      case "$TRIVY_SCAN_IMAGE" in
+        "$CI_REGISTRY"/*)
+          export TRIVY_USERNAME="${TRIVY_USERNAME:-$CI_REGISTRY_USER}"
+          export TRIVY_PASSWORD="${TRIVY_PASSWORD:-$CI_REGISTRY_PASSWORD}" ;;
+      esac
+    # Without a platform Trivy picks linux/amd64 and fails on images built for another architecture
+    # ("no child with platform"). Default to the runner's own architecture, where the image was most
+    # likely built; set TRIVY_PLATFORM when it was built elsewhere.
+    - |
+      if [ -z "${TRIVY_PLATFORM:-}" ]; then
+        case "$(uname -m)" in
+          x86_64) export TRIVY_PLATFORM=linux/amd64 ;;
+          aarch64|arm64) export TRIVY_PLATFORM=linux/arm64 ;;
+        esac
+      fi
+      echo "scanning ${TRIVY_SCAN_IMAGE} for ${TRIVY_PLATFORM:-trivy default platform}"
+    - trivy image --scanners vuln,secret --list-all-pkgs --format json --output trivy-image.json "$TRIVY_SCAN_IMAGE"
+    - trivy convert --format template --template "@/contrib/gitlab.tpl"
+      --output gl-container-scanning-report.json trivy-image.json
+    - trivy convert --format template --template "@/contrib/junit.tpl" --output trivy-image-junit.xml trivy-image.json
+    - trivy convert --format sarif --output trivy-image.sarif trivy-image.json
+    - trivy convert --format cyclonedx --output gl-sbom-image.cdx.json trivy-image.json
+    - trivy image --scanners vuln,secret --skip-db-update --skip-java-db-update --severity "$TRIVY_GATE_SEVERITY"
+      --ignore-unfixed --exit-code 1 --format table "$TRIVY_SCAN_IMAGE"
+  artifacts:
+    paths: [trivy-image.json, trivy-image.sarif, gl-sbom-image.cdx.json]
+    reports:
+      container_scanning: gl-container-scanning-report.json
+      junit: trivy-image-junit.xml
+      cyclonedx: gl-sbom-image.cdx.json
+  rules:
+    - if: $TRIVY_SCAN_IMAGE

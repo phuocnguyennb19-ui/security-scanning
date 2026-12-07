@@ -1,0 +1,109 @@
+# Example .github/workflows/ci.yml for an application repo that builds one image.
+# Copy into the app repo and adjust the build job. Pin the reusable workflows to a
+# protected tag of the templates repo (or a commit SHA).
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Every job states what it needs; nothing is granted by default.
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-image:
+    runs-on: ubuntu-24.04
+    # PRs from forks cannot push packages; scan them without an image instead.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]'):${GITHUB_SHA}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --pull -t "$image" .
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  trivy:
+    needs: build-image
+    # Run the repo scans even when there is no image (fork PR) or the build failed.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      packages: read
+    uses: phuocnguyennb19-ui/security-scanning/.github/workflows/trivy.yml@v1.0.0
+    with:
+      image: ${{ needs.build-image.result == 'success' && needs.build-image.outputs.image || '' }}
+
+  sonarqube:
+    needs: trivy
+    # Still analyse when a Trivy gate fails, so both reports exist.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    uses: phuocnguyennb19-ui/security-scanning/.github/workflows/sonarqube.yml@v1.0.0
+    with:
+      trivy-reports: true
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # Deploys the exact image trivy:image scanned. A job runs only when every job in needs succeeded,
+  # so a HIGH/CRITICAL finding (exit 1) in any Trivy gate, or a failed quality gate, means no deploy.
+  deploy:
+    needs: [build-image, trivy, sonarqube]
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    # Protect this environment (required reviewers, deployment branches) in the repo settings.
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      IMAGE: ${{ needs.build-image.outputs.image }}
+    steps:
+      # Replace with the real rollout (helm upgrade, docker compose pull && up -d --wait, ...).
+      - run: echo "deploying $IMAGE"
+
+  # Optional: show Trivy findings in the Security tab (needs GitHub Advanced Security on private repos).
+  code-scanning:
+    needs: trivy
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        scan: [secrets, dependencies, iac, image]
+    steps:
+      # A pattern that matches nothing downloads nothing (trivy-image when no image was built).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: trivy-${{ matrix.scan }}
+          merge-multiple: true
+      - if: hashFiles(format('trivy-{0}.sarif', matrix.scan)) != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-${{ matrix.scan }}.sarif
+          category: trivy-${{ matrix.scan }}

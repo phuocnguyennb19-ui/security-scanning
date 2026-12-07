@@ -1,0 +1,20 @@
+# Copy to .trivyignore.yaml at the root of an application repo. Every entry: exact purl/path scope,
+# a statement with owner and ticket, and expired_at. An expired entry stops matching, so the finding
+# blocks again until it is re-reviewed. DevSecOps approves every change to this file.
+vulnerabilities:
+  - id: CVE-2026-12345
+    purls:
+      - pkg:pypi/requests@2.31.0
+    statement: Vulnerable function is never called (owner team-a, ticket SEC-12).
+    expired_at: 2027-03-01
+secrets:
+  - id: generic-api-key
+    paths:
+      - tests/fixtures/fake_key.txt
+    statement: Fake key used by unit tests (owner team-a).
+misconfigurations:
+  - id: DS-0026
+    paths:
+      - docker/dev.Dockerfile
+    statement: Local development image only, never deployed (owner team-a).
+    expired_at: 2027-03-01

@@ -1,0 +1,61 @@
+# Example .gitlab-ci.yml for an application repo that builds one image.
+# Copy into the app repo and adjust the include path/ref and the build job.
+
+# One pipeline per change: MR pipeline while an MR is open, branch pipeline otherwise, plus tags.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+include:
+  - project: <group>/security-scanning
+    ref: v1.0.0
+    file:
+      - gitlab/trivy.gitlab-ci.yml
+      - gitlab/sonarqube.gitlab-ci.yml
+
+stages:
+  - build
+  - test
+  - deploy
+
+variables:
+  # Build pushes this tag; trivy:image scans it in the test stage.
+  TRIVY_SCAN_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+
+build-image:
+  stage: build
+  image: docker:29.10.1-cli
+  services:
+    - docker:29.10.1-dind
+  variables:
+    DOCKER_TLS_CERTDIR: /certs
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build --pull -t "$TRIVY_SCAN_IMAGE" .
+    - docker push "$TRIVY_SCAN_IMAGE"
+
+# Deploys the exact image that trivy:image scanned. needs makes it wait for every security gate and
+# skips it when any of them failed: a HIGH/CRITICAL finding (exit 1) means no deploy.
+deploy:
+  stage: deploy
+  image: docker:29.10.1-cli
+  needs:
+    - job: build-image
+    - job: trivy:image
+    - job: trivy:secrets
+    - job: trivy:dependencies
+    - job: trivy:iac
+    - job: sonarqube
+      optional: true  # only exists on the default branch
+  environment:
+    name: production
+  resource_group: production
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    # Replace with the real rollout (helm upgrade, docker compose pull && up -d --wait, ...).
+    - echo "deploying $TRIVY_SCAN_IMAGE"

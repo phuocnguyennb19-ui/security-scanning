@@ -1,0 +1,109 @@
+# SonarQube analysis for any GitHub repository: the GitHub Actions twin of gitlab/sonarqube.gitlab-ci.yml.
+# Call it from the shared templates repo, pinned to a protected tag or a commit SHA:
+#
+#   jobs:
+#     sonarqube:
+#       needs: trivy                  # optional, to import Trivy SARIF as external issues
+#       if: ${{ !cancelled() }}       # still analyse when a Trivy gate fails
+#       permissions: { contents: read }
+#       uses: phuocnguyennb19-ui/security-scanning/.github/workflows/sonarqube.yml@v1.0.0
+#       with: { trivy-reports: true }
+#       secrets:
+#         SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+#         SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+#
+# SONAR_TOKEN: a Global Analysis Token (sqa_) of a technical user with Execute Analysis + Create
+# Projects only, or a Project Analysis Token (sqp_) for sensitive repos. Store it as an organization
+# secret limited to the repos that need it. The action reads it from the environment, so it never
+# appears on a command line.
+#
+# The job waits for the quality gate and fails the run when it fails.
+# SonarQube Community Build analyses one branch per project: the job runs on pushes to the default
+# branch (and workflow_dispatch there) only. With Developer Edition or higher, set pr-analysis: true.
+# PRs from forks get no secrets, so they are never analysed.
+#
+# Project settings come from sonar-project.properties when the repo has one; otherwise the key is
+# <owner>_<repo>. Java needs compiled classes: use the Maven/Gradle Sonar plugin in a job of your own.
+
+name: sonarqube
+
+on:
+  workflow_call:
+    inputs:
+      project-key:
+        description: Project key when the repo has no sonar-project.properties. Default <owner>_<repo>.
+        type: string
+        default: ""
+      pr-analysis:
+        description: Analyse same-repo pull requests (Developer Edition or higher).
+        type: boolean
+        default: false
+      trivy-reports:
+        description: Download the trivy-* artifacts of this run and import their SARIF files.
+        type: boolean
+        default: false
+      runs-on:
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      SONAR_TOKEN:
+        required: true
+      SONAR_HOST_URL:
+        required: true
+
+permissions: {}
+
+jobs:
+  sonarqube:
+    if: >-
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        && github.ref_name == github.event.repository.default_branch)
+      || (github.event_name == 'pull_request' && inputs.pr-analysis
+        && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history for blame data (new-code detection and issue assignment).
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.trivy-reports
+        with:
+          pattern: trivy-*
+          merge-multiple: true
+
+      - name: Build scanner arguments
+        id: args
+        env:
+          PROJECT_KEY: ${{ inputs.project-key }}
+        run: |
+          args="-Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=600"
+          if [ ! -f sonar-project.properties ]; then
+            key="${PROJECT_KEY:-$(printf '%s' "$GITHUB_REPOSITORY" | tr '/' '_')}"
+            # The key goes into a space-separated argument list: allow SonarQube's key charset only.
+            case "$key" in
+              *[!A-Za-z0-9_.:-]*|"") echo "Invalid SonarQube project key: $key" >&2; exit 1 ;;
+            esac
+            args="$args -Dsonar.projectKey=$key -Dsonar.projectName=$GITHUB_REPOSITORY"
+          fi
+          sarif=""
+          for f in trivy-*.sarif; do
+            if [ -e "$f" ]; then sarif="${sarif:+$sarif,}$f"; fi
+          done
+          if [ -n "$sarif" ]; then
+            args="$args -Dsonar.sarifReportPaths=$sarif"
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
+      # Official SonarSource action: downloads sonar-scanner-cli 8.5.0.16571 and verifies its GPG signature.
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: ${{ steps.args.outputs.args }}

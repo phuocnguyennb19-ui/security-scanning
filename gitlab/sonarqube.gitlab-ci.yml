@@ -1,0 +1,71 @@
+# SonarQube analysis for any GitLab project. Include it from the shared templates project:
+#
+#   include:
+#     - project: <group>/security-scanning
+#       ref: v1.0.0
+#       file: gitlab/sonarqube.gitlab-ci.yml
+#
+# Needs two CI/CD variables at group level: SONAR_HOST_URL and SONAR_TOKEN (a Global or Project
+# Analysis token; masked, hidden and protected). The scanner reads both from the environment, so the
+# token never appears on a command line.
+#
+# The job waits for the quality gate and fails the pipeline when it fails.
+# SonarQube Community Build analyses one branch per project: the job runs on the default branch only.
+# With Developer Edition or higher, set SONAR_MR_ANALYSIS=true to analyse merge requests as well.
+#
+# Project settings come from sonar-project.properties when the repo has one (sources, exclusions,
+# coverage report paths); otherwise the key defaults to the GitLab project path. Java needs compiled
+# classes (sonar.java.binaries): use the Maven/Gradle Sonar plugin in a job of your own instead.
+
+# Portability: SONAR_SCANNER_IMAGE can point at a mirror. The scanner image is linux/amd64 only:
+# on arm64-only runner fleets give this job an amd64 runner (`sonarqube: tags: [...]`) or make sure
+# the runner hosts have qemu binfmt. Needs a docker or kubernetes executor.
+variables:
+  SONAR_SCANNER_IMAGE: sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0
+  SONAR_MR_ANALYSIS: "false"
+
+sonarqube:
+  stage: test
+  image:
+    name: ${SONAR_SCANNER_IMAGE}
+    entrypoint: [""]
+  interruptible: true
+  variables:
+    # Full history for blame data (new-code detection and issue assignment).
+    GIT_DEPTH: "0"
+    SONAR_USER_HOME: ${CI_PROJECT_DIR}/.sonar
+  cache:
+    key: sonar-${SONAR_SCANNER_IMAGE}
+    paths:
+      - .sonar/cache
+  # Trivy SARIF reports, when the trivy template is included, show up as external issues in SonarQube.
+  needs:
+    - job: trivy:dependencies
+      optional: true
+    - job: trivy:iac
+      optional: true
+    - job: trivy:secrets
+      optional: true
+  script:
+    - |
+      if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+        echo "SONAR_HOST_URL and SONAR_TOKEN must be set as CI/CD variables" >&2
+        exit 1
+      fi
+      set -- -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=600
+      if [ ! -f sonar-project.properties ]; then
+        set -- "$@" "-Dsonar.projectKey=${SONAR_PROJECT_KEY:-$CI_PROJECT_PATH_SLUG}" "-Dsonar.projectName=${CI_PROJECT_PATH}"
+      fi
+      sarif=$(ls trivy-*.sarif 2>/dev/null | paste -sd, -)
+      if [ -n "$sarif" ]; then
+        set -- "$@" "-Dsonar.sarifReportPaths=${sarif}"
+      fi
+      sonar-scanner "$@"
+  # when: always keeps the analysis running when a Trivy gate fails, so both reports exist.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $SONAR_MR_ANALYSIS == "true"
+      when: always
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: always

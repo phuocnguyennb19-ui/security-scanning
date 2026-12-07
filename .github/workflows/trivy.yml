@@ -1,0 +1,240 @@
+# Trivy scans for any GitHub repository: the GitHub Actions twin of gitlab/trivy.gitlab-ci.yml.
+# Call it from the shared templates repo, pinned to a protected tag or a commit SHA:
+#
+#   jobs:
+#     trivy:
+#       permissions: { contents: read, packages: read }
+#       uses: phuocnguyennb19-ui/security-scanning/.github/workflows/trivy.yml@v1.0.0
+#       with:
+#         image: ghcr.io/<owner>/<app>:${{ github.sha }}   # optional; must already be pushed
+#
+# Jobs (all blocking):
+#   trivy:secrets       secrets in the working tree, any severity blocks
+#   trivy:dependencies  lockfile CVEs, blocks on gate-severity with a fix available; CycloneDX SBOM
+#   trivy:iac           Dockerfile/Compose/K8s/Helm/Terraform misconfig, blocks on gate-severity
+#   trivy:image         only when inputs.image is set
+#
+# Each job uploads an artifact named trivy-<scan> with the full report (all severities) as JSON and
+# SARIF; the sonarqube workflow imports the SARIF files. Code scanning upload is left to the caller,
+# because it needs security-events: write (and GitHub Advanced Security on private repos).
+# Exceptions live in the repo's .trivyignore.yaml, each with a statement and expired_at; never lower
+# the gate or add continue-on-error to get a green run.
+#
+# Trivy runs from the aquasec/trivy image (same pinned version as GitLab), not from a third-party
+# action, so the only actions used are GitHub's own, pinned by commit SHA.
+
+name: trivy
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image reference to scan. Empty = trivy:image does not run.
+        type: string
+        default: ""
+      platform:
+        description: >-
+          os/arch of inputs.image (e.g. linux/arm64). Empty = the runner's own architecture, where the
+          image was most likely built; set it when the image was built for another one.
+        type: string
+        default: ""
+      gate-severity:
+        type: string
+        default: HIGH,CRITICAL
+      trivy-version:
+        type: string
+        default: "0.76.2"
+      trivy-repository:
+        description: Image repository of Trivy; point it at a mirror for air-gapped runners or rate limits.
+        type: string
+        default: aquasec/trivy
+      insecure-registry:
+        description: Allow a plain-HTTP or self-signed registry for inputs.image.
+        type: boolean
+        default: false
+      db-repository:
+        description: Mirror for the vulnerability DB (air-gapped runners). Empty = Trivy default.
+        type: string
+        default: ""
+      java-db-repository:
+        description: Mirror for the Java DB. Empty = Trivy default.
+        type: string
+        default: ""
+      runs-on:
+        description: Runner label; the runner needs Docker.
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      registry-username:
+        description: Registry user for inputs.image. Not needed for GHCR (the job token is used there).
+        required: false
+      registry-password:
+        description: Registry password or token for inputs.image.
+        required: false
+
+permissions: {}
+
+env:
+  TRIVY_CACHE_DIR: .trivycache
+  TRIVY_NO_PROGRESS: "true"
+  TRIVY_TIMEOUT: 15m
+  TRIVY_SKIP_DIRS: .trivycache,.sonar
+
+jobs:
+  repo:
+    name: trivy:${{ matrix.scan }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        scan: [secrets, dependencies, iac]
+    env:
+      SCAN: ${{ matrix.scan }}
+      TRIVY_IMAGE: ${{ inputs.trivy-repository }}:${{ inputs.trivy-version }}
+      GATE_SEVERITY: ${{ inputs.gate-severity }}
+      DB_REPOSITORY: ${{ inputs.db-repository }}
+      JAVA_DB_REPOSITORY: ${{ inputs.java-db-repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .trivycache
+          # One cache entry per day: the DB is refreshed daily, and per-run keys would fill the quota.
+          key: trivy-${{ inputs.trivy-version }}-${{ matrix.scan }}-${{ steps.day.outputs.day }}
+          restore-keys: trivy-${{ inputs.trivy-version }}-${{ matrix.scan }}-
+
+      - name: Scan and gate
+        run: |
+          # Trivy aborts when TRIVY_IGNOREFILE names a missing file, so set it only when the repo has one.
+          if [ -f .trivyignore.yaml ]; then export TRIVY_IGNOREFILE=.trivyignore.yaml; fi
+          if [ -n "$DB_REPOSITORY" ]; then export TRIVY_DB_REPOSITORY="$DB_REPOSITORY"; fi
+          if [ -n "$JAVA_DB_REPOSITORY" ]; then export TRIVY_JAVA_DB_REPOSITORY="$JAVA_DB_REPOSITORY"; fi
+          trivy() {
+            docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src \
+              -e TRIVY_CACHE_DIR -e TRIVY_NO_PROGRESS -e TRIVY_TIMEOUT -e TRIVY_SKIP_DIRS -e TRIVY_IGNOREFILE \
+              -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
+              "$TRIVY_IMAGE" "$@"
+          }
+          report="trivy-${SCAN}.json"
+          case "$SCAN" in
+            secrets)
+              trivy fs --scanners secret --format json --output "$report" . ;;
+            dependencies)
+              trivy fs --scanners vuln --list-all-pkgs --format json --output "$report" .
+              trivy convert --format cyclonedx --output sbom-repo.cdx.json "$report" ;;
+            iac)
+              trivy config --format json --output "$report" . ;;
+          esac
+          trivy convert --format sarif --output "trivy-${SCAN}.sarif" "$report"
+          case "$SCAN" in
+            # Trivy masks the matched value in its output; the gate prints rule, file and line only.
+            secrets)
+              trivy convert --format table --exit-code 1 "$report" ;;
+            # Second pass on the cached DB, because --ignore-unfixed is a scan option, not a convert one.
+            dependencies)
+              trivy fs --scanners vuln --skip-db-update --skip-java-db-update --severity "$GATE_SEVERITY" \
+                --ignore-unfixed --exit-code 1 --format table . ;;
+            iac)
+              trivy convert --format table --severity "$GATE_SEVERITY" --exit-code 1 "$report" ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: trivy-${{ matrix.scan }}
+          path: |
+            trivy-${{ matrix.scan }}.json
+            trivy-${{ matrix.scan }}.sarif
+            sbom-repo.cdx.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  image:
+    name: trivy:image
+    if: inputs.image != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ inputs.image }}
+      PLATFORM: ${{ inputs.platform }}
+      INSECURE_REGISTRY: ${{ inputs.insecure-registry }}
+      TRIVY_IMAGE: ${{ inputs.trivy-repository }}:${{ inputs.trivy-version }}
+      GATE_SEVERITY: ${{ inputs.gate-severity }}
+      REGISTRY_USERNAME: ${{ secrets.registry-username }}
+      REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+      GHCR_TOKEN: ${{ github.token }}
+      DB_REPOSITORY: ${{ inputs.db-repository }}
+      JAVA_DB_REPOSITORY: ${{ inputs.java-db-repository }}
+    steps:
+      # Only for the repo's .trivyignore.yaml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .trivycache
+          # One cache entry per day: the DB is refreshed daily, and per-run keys would fill the quota.
+          key: trivy-${{ inputs.trivy-version }}-image-${{ steps.day.outputs.day }}
+          restore-keys: trivy-${{ inputs.trivy-version }}-image-
+
+      - name: Scan and gate
+        run: |
+          if [ -f .trivyignore.yaml ]; then export TRIVY_IGNOREFILE=.trivyignore.yaml; fi
+          if [ -n "$DB_REPOSITORY" ]; then export TRIVY_DB_REPOSITORY="$DB_REPOSITORY"; fi
+          if [ -n "$JAVA_DB_REPOSITORY" ]; then export TRIVY_JAVA_DB_REPOSITORY="$JAVA_DB_REPOSITORY"; fi
+          # The job's GITHUB_TOKEN is only ever sent to GHCR; any other registry needs the secrets.
+          if [ -n "$PLATFORM" ]; then
+            export TRIVY_PLATFORM="$PLATFORM"
+          else
+            # Without a platform Trivy picks linux/amd64 and fails on images built for another one.
+            case "$(uname -m)" in
+              x86_64) export TRIVY_PLATFORM=linux/amd64 ;;
+              aarch64|arm64) export TRIVY_PLATFORM=linux/arm64 ;;
+            esac
+          fi
+          if [ "$INSECURE_REGISTRY" = true ]; then export TRIVY_INSECURE=true; fi
+          if [ -n "$REGISTRY_USERNAME" ]; then
+            export TRIVY_USERNAME="$REGISTRY_USERNAME" TRIVY_PASSWORD="$REGISTRY_PASSWORD"
+          elif [ "${IMAGE#ghcr.io/}" != "$IMAGE" ]; then
+            export TRIVY_USERNAME="$GITHUB_ACTOR" TRIVY_PASSWORD="$GHCR_TOKEN"
+          fi
+          # Credentials reach the container by name (-e VAR), never on the command line.
+          trivy() {
+            docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src \
+              -e TRIVY_CACHE_DIR -e TRIVY_NO_PROGRESS -e TRIVY_TIMEOUT -e TRIVY_SKIP_DIRS -e TRIVY_IGNOREFILE \
+              -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
+              -e TRIVY_USERNAME -e TRIVY_PASSWORD -e TRIVY_PLATFORM -e TRIVY_INSECURE \
+              "$TRIVY_IMAGE" "$@"
+          }
+          trivy image --scanners vuln,secret --list-all-pkgs --format json --output trivy-image.json "$IMAGE"
+          trivy convert --format sarif --output trivy-image.sarif trivy-image.json
+          trivy convert --format cyclonedx --output sbom-image.cdx.json trivy-image.json
+          trivy image --scanners vuln,secret --skip-db-update --skip-java-db-update --severity "$GATE_SEVERITY" \
+            --ignore-unfixed --exit-code 1 --format table "$IMAGE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: trivy-image
+          path: |
+            trivy-image.json
+            trivy-image.sarif
+            sbom-image.cdx.json
+          if-no-files-found: ignore
+          retention-days: 30
